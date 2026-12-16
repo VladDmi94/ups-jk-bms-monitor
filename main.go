@@ -30,6 +30,7 @@ const (
 	maxRxBuffer    = 4096             // защита от разрастания буфера приёма
 	dischargeLimit = -0.1             // ток ниже этого значения (А) = работа от батареи
 	debounceTicks  = 3                // сколько секунд подряд должно держаться новое состояние питания
+	avgWindow      = 5 * time.Second  // окно усреднения тока для расчёта времени
 	staleAfter     = 15 * time.Second // после этого данные считаются устаревшими
 	kickAfter      = 10 * time.Second // если данных нет — повторно «будим» стрим BMS
 	kickTimeout    = 5 * time.Second  // максимум на одну команду «будоражения» (защита от зависшего await)
@@ -153,7 +154,7 @@ type Telemetry struct {
 	SOC             uint16
 	Voltage         float64 // напряжение сборки, В
 	Current         float64 // мгновенный ток (А): минус = разряд, плюс = заряд
-	SmoothedCurrent float64 // EMA-сглаженный ток (А), для расчёта оставшегося времени
+	SmoothedCurrent float64 // средний ток за avgWindow (А), для расчёта оставшегося времени
 	Mos             float64 // температура MOS, °C
 	T1              float64 // температура датчика T1, °C
 	T2              float64 // температура датчика T2, °C
@@ -162,25 +163,49 @@ type Telemetry struct {
 }
 
 type BMSState struct {
-	mu sync.Mutex
-	t  Telemetry
+	mu      sync.Mutex
+	t       Telemetry
+	samples []currentSample // замеры тока за последние avgWindow в текущем режиме
 }
 
-// emaAlpha — коэффициент сглаживания тока (0..1). Чем меньше, тем плавнее.
-// 0.1 = вес нового значения 10%, за ~10 с подстраивается под реальное изменение.
-const emaAlpha = 0.1
+type currentSample struct {
+	at   time.Time
+	amps float64
+}
+
+// currentMode: -1 разряд, +1 заряд, 0 тока практически нет.
+func currentMode(amps float64) int {
+	switch {
+	case amps < dischargeLimit:
+		return -1
+	case amps > -dischargeLimit:
+		return 1
+	}
+	return 0
+}
 
 func (s *BMSState) update(soc uint16, voltage, current, mos, t1, t2 float64) {
 	s.mu.Lock()
-	// EMA: новое сглаженное = alpha * мгновенное + (1 - alpha) * предыдущее сглаженное
-	smoothed := s.t.SmoothedCurrent
-	if !s.t.Valid {
-		smoothed = current // первое значение — без сглаживания
-	} else {
-		smoothed = emaAlpha*current + (1-emaAlpha)*smoothed
+	defer s.mu.Unlock()
+	now := time.Now()
+
+	// при смене режима (сеть <-> батарея) старые замеры не должны попадать в среднее
+	if n := len(s.samples); n > 0 && currentMode(current) != currentMode(s.samples[n-1].amps) {
+		s.samples = s.samples[:0]
 	}
-	s.t = Telemetry{SOC: soc, Voltage: voltage, Current: current, SmoothedCurrent: smoothed, Mos: mos, T1: t1, T2: t2, Valid: true, Updated: time.Now()}
-	s.mu.Unlock()
+	// отбрасываем замеры старше окна
+	for len(s.samples) > 0 && now.Sub(s.samples[0].at) > avgWindow {
+		s.samples = s.samples[1:]
+	}
+	s.samples = append(s.samples, currentSample{now, current})
+
+	var sum float64
+	for _, x := range s.samples {
+		sum += x.amps
+	}
+	smoothed := sum / float64(len(s.samples))
+
+	s.t = Telemetry{SOC: soc, Voltage: voltage, Current: current, SmoothedCurrent: smoothed, Mos: mos, T1: t1, T2: t2, Valid: true, Updated: now}
 }
 
 func (s *BMSState) get() Telemetry {
@@ -549,9 +574,8 @@ func bmsLoop(cfg Config, state *BMSState, stop <-chan struct{}, done chan<- stru
 
 // ---------- Вспомогательные функции ----------
 
-// formatRemainingTime: расчёт оставшегося времени по СГЛАЖЕННОМУ току (EMA).
+// formatRemainingTime: расчёт оставшегося времени по СРЕДНЕМУ току за avgWindow.
 // Мгновенный ток скачет (балансировка, нагрузка, шум), из-за чего время «прыгает».
-// EMA с alpha=0.1 сглаживает шум, но за ~10 с подстраивается под реальное изменение нагрузки.
 func formatRemainingTime(soc uint16, smoothedCurrent, capacityAh float64) string {
 	if smoothedCurrent >= dischargeLimit {
 		return "н/д"
@@ -1086,7 +1110,6 @@ func main() {
 		stale              bool
 		lossTime           time.Time
 		chargeAtLoss       uint16
-		smoothedAtLoss     float64 // снимок сглаженного тока в момент отключения (для согласованности лог/Telegram)
 		nextShutdownTry    time.Time
 		tempAlerted        bool // предупреждение о температуре уже отправлено (сработает повторно после отката ниже порога)
 	)
@@ -1175,9 +1198,8 @@ func main() {
 				notified = false
 				lossTime = time.Now()
 				chargeAtLoss = t.SOC
-				smoothedAtLoss = t.SmoothedCurrent // снимок для согласованности лог/Telegram
 				writeLog("Отключение электричества! Заряд: %d%%, осталось: %s.",
-					chargeAtLoss, formatRemainingTime(chargeAtLoss, smoothedAtLoss, cfg.BatteryCapacityAh))
+					chargeAtLoss, formatRemainingTime(chargeAtLoss, t.SmoothedCurrent, cfg.BatteryCapacityAh))
 			} else {
 				// 3. Восстановление питания
 				duration := time.Since(lossTime)
@@ -1217,17 +1239,17 @@ func main() {
 		}
 
 		// 2. Уведомление в Telegram с задержкой (чтобы не спамить из-за коротких пропаданий).
-		// Использует СНИМКИ (chargeAtLoss, smoothedAtLoss) из момента отключения,
-		// чтобы совпадать с логом (иначе EMA подстроится за DELAY_NOTIFY секунд).
-		if !notified && time.Since(lossTime).Seconds() >= cfg.DelayNotify {
+		// Заряд берётся на момент отключения, а время считается по среднему току
+		// на момент отправки. Если разряд уже прекратился (свет вернулся) — не отправляем.
+		if !notified && battery && time.Since(lossTime).Seconds() >= cfg.DelayNotify {
 			notifier.Send(fmt.Sprintf("%s — Отключение электричества!\nЗаряд: %d%%, осталось: %s.",
 				lossTime.Format("02.01.2006 15:04:05"), chargeAtLoss,
-				formatRemainingTime(chargeAtLoss, smoothedAtLoss, cfg.BatteryCapacityAh)))
+				formatRemainingTime(chargeAtLoss, t.SmoothedCurrent, cfg.BatteryCapacityAh)))
 			notified = true
 		}
 
 		// 3. Предупреждение о низком заряде (разовое, до аварийного выключения)
-		if !lowBatteryNotified && t.SOC <= cfg.LowBatteryThreshold {
+		if !lowBatteryNotified && battery && t.SOC <= cfg.LowBatteryThreshold {
 			notifier.Send(fmt.Sprintf("%s — Низкий уровень!\nЗаряд: %d%%, осталось: %s.",
 				stamp(), t.SOC, formatRemainingTime(t.SOC, t.SmoothedCurrent, cfg.BatteryCapacityAh)))
 			lowBatteryNotified = true
