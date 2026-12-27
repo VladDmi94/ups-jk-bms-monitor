@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -51,7 +50,6 @@ var (
 type Config struct {
 	TargetBMSName       string
 	BatteryCapacityAh   float64
-	DelayNotify         float64
 	ShutdownThreshold   uint16
 	LowBatteryThreshold uint16 // порог SOC (%) для предупреждения о низком заряде
 	ShutdownTimeout     int
@@ -281,61 +279,6 @@ func parseTelemetry(frame []byte, state *BMSState) {
 	t1 := float64(int16(binary.LittleEndian.Uint16(frame[162:164]))) * 0.1
 	t2 := float64(int16(binary.LittleEndian.Uint16(frame[164:166]))) * 0.1
 	state.update(uint16(soc), voltage, float64(rawCurrent)*0.001, mos, t1, t2)
-}
-
-// ---------- Telegram (асинхронно, с повторами) ----------
-
-type Notifier struct {
-	token, chatID string
-	queue         chan string
-}
-
-func NewNotifier(token, chatID string) *Notifier {
-	n := &Notifier{token: token, chatID: chatID, queue: make(chan string, 32)}
-	go n.worker()
-	return n
-}
-
-// Send не блокирует основной цикл, даже если интернета нет.
-func (n *Notifier) Send(text string) {
-	select {
-	case n.queue <- text:
-	default:
-		writeLog("Очередь Telegram переполнена, сообщение отброшено")
-	}
-}
-
-func (n *Notifier) worker() {
-	for text := range n.queue {
-		for attempt := 1; attempt <= 10; attempt++ {
-			retry, err := n.post(text)
-			if err == nil {
-				break
-			}
-			if attempt == 1 || !retry || attempt == 10 {
-				writeLog("Telegram: ошибка отправки (попытка %d): %v", attempt, err)
-			}
-			if !retry {
-				break
-			}
-			time.Sleep(10 * time.Second)
-		}
-	}
-}
-
-func (n *Notifier) post(text string) (retry bool, err error) {
-	body := url.Values{"chat_id": {n.chatID}, "text": {text}}.Encode()
-	code, err := winhttpPost("api.telegram.org", "/bot"+n.token+"/sendMessage", body)
-	if err != nil {
-		// ошибки WinHTTP не содержат URL (а значит, и токен), но на всякий случай вырезаем его
-		return true, errors.New(strings.ReplaceAll(err.Error(), n.token, "***"))
-	}
-	if code == 200 {
-		return false, nil
-	}
-	// 4xx (кроме 429) — ошибка настроек (токен/chat_id), повторять бессмысленно
-	permanent := code >= 400 && code < 500 && code != 429
-	return !permanent, fmt.Errorf("HTTP %d", code)
 }
 
 // ---------- BLE: подключение и автопереподключение ----------
@@ -631,8 +574,6 @@ func fmtDur(d time.Duration) string {
 	return fmt.Sprintf("%d мин %d сек", s/60, s%60)
 }
 
-func stamp() string { return time.Now().Format("02.01.2006 15:04:05") }
-
 // hiddenCmd запускает консольную утилиту без мелькающего окна (важно при сборке с -H windowsgui).
 func hiddenCmd(name string, args ...string) *exec.Cmd {
 	c := exec.Command(name, args...)
@@ -646,81 +587,6 @@ func shutdownCmd(timeoutSec int) *exec.Cmd {
 
 func abortShutdownCmd() *exec.Cmd {
 	return hiddenCmd("shutdown", "/a")
-}
-
-// ---------- WinHTTP (вместо net/http: экономит ~3.5 МБ в exe) ----------
-
-var (
-	winhttp                 = windows.NewLazySystemDLL("winhttp.dll")
-	pWinHttpOpen            = winhttp.NewProc("WinHttpOpen")
-	pWinHttpSetTimeouts     = winhttp.NewProc("WinHttpSetTimeouts")
-	pWinHttpConnect         = winhttp.NewProc("WinHttpConnect")
-	pWinHttpOpenRequest     = winhttp.NewProc("WinHttpOpenRequest")
-	pWinHttpSendRequest     = winhttp.NewProc("WinHttpSendRequest")
-	pWinHttpReceiveResponse = winhttp.NewProc("WinHttpReceiveResponse")
-	pWinHttpQueryHeaders    = winhttp.NewProc("WinHttpQueryHeaders")
-	pWinHttpCloseHandle     = winhttp.NewProc("WinHttpCloseHandle")
-)
-
-// winhttpPost отправляет POST (form-urlencoded) по HTTPS и возвращает HTTP-статус.
-// Тексты ошибок не содержат path, поэтому токен в них не попадает.
-// Указатели передаются прямо в Call(...) — так их держит живыми //go:uintptrescapes.
-func winhttpPost(host, path, body string) (int, error) {
-	const (
-		accessAutoProxy = 4               // WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY (Win 8.1+)
-		flagSecure      = 0x00800000      // WINHTTP_FLAG_SECURE
-		queryStatus     = 19 | 0x20000000 // WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER
-		timeoutMs       = 10000
-	)
-	fail := func(name string, e error) (int, error) {
-		return 0, fmt.Errorf("%s: %v", name, e)
-	}
-
-	agent, _ := windows.UTF16PtrFromString("ups-jk-bms-monitor")
-	hostP, _ := windows.UTF16PtrFromString(host)
-	verbP, _ := windows.UTF16PtrFromString("POST")
-	pathP, _ := windows.UTF16PtrFromString(path)
-	hdrP, _ := windows.UTF16PtrFromString("Content-Type: application/x-www-form-urlencoded")
-	b := []byte(body)
-	if len(b) == 0 {
-		return 0, errors.New("пустое тело запроса")
-	}
-
-	ses, _, e := pWinHttpOpen.Call(uintptr(unsafe.Pointer(agent)), accessAutoProxy, 0, 0, 0)
-	if ses == 0 {
-		return fail("WinHttpOpen", e)
-	}
-	defer pWinHttpCloseHandle.Call(ses)
-	pWinHttpSetTimeouts.Call(ses, timeoutMs, timeoutMs, timeoutMs, timeoutMs)
-
-	conn, _, e := pWinHttpConnect.Call(ses, uintptr(unsafe.Pointer(hostP)), 443, 0)
-	if conn == 0 {
-		return fail("WinHttpConnect", e)
-	}
-	defer pWinHttpCloseHandle.Call(conn)
-
-	req, _, e := pWinHttpOpenRequest.Call(conn, uintptr(unsafe.Pointer(verbP)), uintptr(unsafe.Pointer(pathP)), 0, 0, 0, flagSecure)
-	if req == 0 {
-		return fail("WinHttpOpenRequest", e)
-	}
-	defer pWinHttpCloseHandle.Call(req)
-
-	r, _, e := pWinHttpSendRequest.Call(req, uintptr(unsafe.Pointer(hdrP)), uintptr(^uint32(0)),
-		uintptr(unsafe.Pointer(&b[0])), uintptr(len(b)), uintptr(len(b)), 0)
-	if r == 0 {
-		return fail("WinHttpSendRequest", e)
-	}
-	if r, _, e = pWinHttpReceiveResponse.Call(req, 0); r == 0 {
-		return fail("WinHttpReceiveResponse", e)
-	}
-
-	var status uint32
-	size := uint32(4)
-	if r, _, e = pWinHttpQueryHeaders.Call(req, queryStatus, 0,
-		uintptr(unsafe.Pointer(&status)), uintptr(unsafe.Pointer(&size)), 0); r == 0 {
-		return fail("WinHttpQueryHeaders", e)
-	}
-	return int(status), nil
 }
 
 // ---------- Иконка в трее (чистый Win32, без сторонних библиотек) ----------
@@ -1062,10 +928,6 @@ func main() {
 	}
 	logPath = logName
 
-	token, chatID := env["TELEGRAM_TOKEN"], env["TELEGRAM_CHAT_ID"]
-	if token == "" || chatID == "" {
-		fatal("Ошибка: TELEGRAM_TOKEN или TELEGRAM_CHAT_ID не заданы в .env!")
-	}
 	if env["TARGET_BMS_NAME"] == "" {
 		fatal("Ошибка: TARGET_BMS_NAME не задан в .env!")
 	}
@@ -1073,7 +935,6 @@ func main() {
 	cfg := Config{
 		TargetBMSName:       env["TARGET_BMS_NAME"],
 		BatteryCapacityAh:   envNum(env, "BATTERY_CAPACITY_AH", 15, 0.1),
-		DelayNotify:         envNum(env, "DELAY_NOTIFY", 60, 0),
 		ShutdownThreshold:   uint16(envNum(env, "SHUTDOWN_THRESHOLD", 10, 1)),
 		LowBatteryThreshold: uint16(envNum(env, "LOW_BATTERY_THRESHOLD", 20, 1)),
 		ShutdownTimeout:     int(envNum(env, "SHUTDOWN_TIMEOUT", 30, 1)),
@@ -1086,7 +947,6 @@ func main() {
 		cfg.ShutdownThreshold = 10
 	}
 
-	notifier := NewNotifier(token, chatID)
 	var state BMSState
 
 	stop := make(chan struct{})
@@ -1102,20 +962,17 @@ func main() {
 	})
 
 	var (
-		onBattery          bool // подтверждённое состояние (с антидребезгом)
-		pending            int  // сколько тиков подряд наблюдается противоположное состояние
-		notified           bool
-		lowBatteryNotified bool // предупреждение о низком заряде уже отправлено
-		shutdownStarted    bool
-		stale              bool
-		lossTime           time.Time
-		chargeAtLoss       uint16
-		nextShutdownTry    time.Time
-		tempAlerted        bool // предупреждение о температуре уже отправлено (сработает повторно после отката ниже порога)
+		onBattery       bool // подтверждённое состояние (с антидребезгом)
+		pending         int  // сколько тиков подряд наблюдается противоположное состояние
+		shutdownStarted bool
+		stale           bool
+		lossTime        time.Time
+		chargeAtLoss    uint16
+		nextShutdownTry time.Time
+		tempAlerted     bool // предупреждение о температуре уже отправлено (сработает повторно после отката ниже порога)
 	)
 
-	// reason — строка для лога; tgTitle/tgBody — заголовок и текст сообщения в Telegram.
-	doShutdown := func(reason, tgTitle, tgBody string) {
+	doShutdown := func(reason string) {
 		if shutdownStarted || time.Now().Before(nextShutdownTry) {
 			return
 		}
@@ -1126,7 +983,6 @@ func main() {
 			return
 		}
 		shutdownStarted = true
-		notifier.Send(fmt.Sprintf("%s — %s\n%s", stamp(), tgTitle, tgBody))
 	}
 
 	sigChan := make(chan os.Signal, 1)
@@ -1173,7 +1029,7 @@ func main() {
 			if onBattery && cfg.StaleShutdown > 0 && age > time.Duration(cfg.StaleShutdown)*time.Second {
 				reason := fmt.Sprintf("Связь с BMS потеряна на %d с при работе от батареи (последний заряд: %d%%).",
 					int(age.Seconds()), t.SOC)
-				doShutdown(reason, "Выключение ПК!", reason)
+				doShutdown(reason)
 			}
 			continue
 		}
@@ -1195,13 +1051,12 @@ func main() {
 			if battery {
 				// 1. Отключение питания
 				onBattery = true
-				notified = false
 				lossTime = time.Now()
 				chargeAtLoss = t.SOC
 				writeLog("Отключение электричества! Заряд: %d%%, осталось: %s.",
 					chargeAtLoss, formatRemainingTime(chargeAtLoss, t.SmoothedCurrent, cfg.BatteryCapacityAh))
 			} else {
-				// 3. Восстановление питания
+				// 2. Восстановление питания
 				duration := time.Since(lossTime)
 				writeLog("Электричество восстановлено. Заряд: %d%%, прошло: %s.", t.SOC, fmtDur(duration))
 
@@ -1210,17 +1065,10 @@ func main() {
 						writeLog("Не удалось отменить выключение: %v", err)
 					} else {
 						writeLog("Выключение ПК отменено.")
-						notifier.Send(fmt.Sprintf("%s — Питание вернулось, выключение ПК отменено.", stamp()))
 					}
 					shutdownStarted = false
 				}
-				if notified {
-					notifier.Send(fmt.Sprintf("%s — Электричество восстановлено.\nЗаряд: %d%%, прошло: %s.",
-						stamp(), t.SOC, fmtDur(duration)))
-				}
 				onBattery = false
-				notified = false
-				lowBatteryNotified = false
 			}
 		}
 
@@ -1238,49 +1086,26 @@ func main() {
 			continue
 		}
 
-		// 2. Уведомление в Telegram с задержкой (чтобы не спамить из-за коротких пропаданий).
-		// Заряд берётся на момент отключения, а время считается по среднему току
-		// на момент отправки. Если разряд уже прекратился (свет вернулся) — не отправляем.
-		if !notified && battery && time.Since(lossTime).Seconds() >= cfg.DelayNotify {
-			notifier.Send(fmt.Sprintf("%s — Отключение электричества!\nЗаряд: %d%%, осталось: %s.",
-				lossTime.Format("02.01.2006 15:04:05"), chargeAtLoss,
-				formatRemainingTime(chargeAtLoss, t.SmoothedCurrent, cfg.BatteryCapacityAh)))
-			notified = true
-		}
-
-		// 3. Предупреждение о низком заряде (разовое, до аварийного выключения)
-		if !lowBatteryNotified && battery && t.SOC <= cfg.LowBatteryThreshold {
-			notifier.Send(fmt.Sprintf("%s — Низкий уровень!\nЗаряд: %d%%, осталось: %s.",
-				stamp(), t.SOC, formatRemainingTime(t.SOC, t.SmoothedCurrent, cfg.BatteryCapacityAh)))
-			lowBatteryNotified = true
-		}
-
-		// 4. Выключение ПК при критическом заряде
+		// 3. Выключение ПК при критическом заряде
 		if t.SOC <= cfg.ShutdownThreshold {
 			onBatt := fmtDur(time.Since(lossTime))
-			doShutdown(
-				fmt.Sprintf("Критический уровень заряда (%d%%), на батарее: %s.", t.SOC, onBatt),
-				"Критический уровень! Выключение ПК!",
-				fmt.Sprintf("Заряд: %d%%, прошло: %s.", t.SOC, onBatt))
+			doShutdown(fmt.Sprintf("Критический уровень заряда (%d%%), на батарее: %s.", t.SOC, onBatt))
 		}
 
-		// 5. Предупреждение о высокой температуре (MOS / T1 / T2)
+		// 4. Предупреждение о высокой температуре (MOS / T1 / T2)
 		// Разовый алерт при превышении порога; повторно — только после отката
 		// всех датчиков ниже порога на TEMP_HYSTERESIS.
 		if !tempAlerted {
 			if t.Mos >= cfg.TempThreshold {
 				writeLog("Высокая температура MOS: %g°C.", t.Mos)
-				notifier.Send(fmt.Sprintf("%s — Высокая температура MOS: %g°C.", stamp(), t.Mos))
 				tempAlerted = true
 			}
 			if t.T1 >= cfg.TempThreshold {
 				writeLog("Высокая температура T1: %g°C.", t.T1)
-				notifier.Send(fmt.Sprintf("%s — Высокая температура T1: %g°C.", stamp(), t.T1))
 				tempAlerted = true
 			}
 			if t.T2 >= cfg.TempThreshold {
 				writeLog("Высокая температура T2: %g°C.", t.T2)
-				notifier.Send(fmt.Sprintf("%s — Высокая температура T2: %g°C.", stamp(), t.T2))
 				tempAlerted = true
 			}
 		} else if t.Mos < cfg.TempThreshold-cfg.TempHysteresis &&
